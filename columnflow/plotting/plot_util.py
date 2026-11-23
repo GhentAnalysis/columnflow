@@ -1175,8 +1175,8 @@ def blind_sensitive_bins(
         h.values()[..., mask] = -999
         h.variances()[..., mask] = 0
 
-    # merge all histograms
-    hists = law.util.merge_dicts(signals, backgrounds, data)
+    # replace the data histograms, keeping the original process order (which defines the stacking order)
+    hists = {proc: data.get(proc, h) for proc, h in hists.items()}
 
     return hists
 
@@ -1330,6 +1330,8 @@ def calculate_stat_error(h: hist.Hist, error_type: str, density: bool = True) ->
         yerr_lower = values - confidence_interval[0]
         yerr_upper = confidence_interval[1] - values
         yerr = np.array([yerr_lower, yerr_upper])
+        # no errors for blinded bins
+        yerr[:, values < 0] = 0
 
         if np.any(yerr < 0):
             logger.warning("found yerr < 0, forcing to 0; this should not happen, please check your histogram")

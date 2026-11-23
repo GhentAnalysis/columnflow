@@ -296,7 +296,10 @@ def draw_errorbars(
 
     assert error_type in {"variance", "poisson_unweighted", "poisson_weighted"}
 
-    values = h.values() / norm
+    # negative values mark blinded bins (see blind_sensitive_bins); hide them via nan so that they are neither drawn
+    # nor taken into account by the axis autoscaling
+    blinded = h.values() < 0
+    values = np.where(blinded, np.nan, h.values() / norm)
 
     defaults = {
         "x": get_bin_positions(h.axes[0])[0],
@@ -320,6 +323,7 @@ def draw_errorbars(
         # replace inf with nan for any bin where norm = 0 and calculate_stat_error returns a non zero value
         if np.any(np.isinf(yerr)):
             yerr[np.isinf(yerr)] = np.nan
+        yerr[..., blinded] = np.nan
         defaults["yerr"] = yerr
 
     ax.errorbar(**defaults)

@@ -724,6 +724,10 @@ def create_category_combinations(
 
     n_created_categories = 0
     unique_ids_cache = {cat.id for cat, _, _ in config.walk_categories()}
+
+    # lookup table of existing categories by name for connecting parents, since a deep lookup via
+    # config.get_category revisits categories with several parents and becomes very slow for large category graphs
+    existing_categories: dict[str, od.Category] = {cat.name: cat for cat, _, _ in config.walk_categories()}
     n_groups = len(categories)
     group_names = list(categories.keys())
     safe_groups = {name for name, group in categories.items() if group.is_partition}
@@ -844,6 +848,8 @@ def create_category_combinations(
                         })
                         if parent_cat_name in created_categories:
                             parent_cat = created_categories[parent_cat_name]
+                        elif parent_cat_name in existing_categories:
+                            parent_cat = existing_categories[parent_cat_name]
                         else:
                             parent_cat = config.get_category(parent_cat_name, deep=True)
                     # connect
