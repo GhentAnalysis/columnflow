@@ -17,7 +17,8 @@ or a three dimensional variables, e.g.
 ```
 where the first variable is the one displayed on the x axis and the second one is the ancillary binning.
 `x_labels` and `discrete_x=True` of the ancillary variable can be used to put labels on each of the side-by-side plots.
-The tag "Ancillary region X:" is currently pre-pended per default.
+The tag "Ancillary region X:" is pre-pended per default; the style config key ``aux_label_prefix`` (a format string
+with the 1-based region number, empty: no prefix) changes it.
 
 For 3d variables, the third variable is the gen level variable for splitting the processes.
 Per default all processes are merged along the third axis, unless they are specified in the general options:
@@ -455,11 +456,13 @@ def plot_unrolled(
     annotate_kwargs.update(style_config.get("annotate_cfg", {}))
 
     # add aux binning labels to the top right of each plot
+    aux_label_prefix = style_config.get("aux_label_prefix", "Ancillary region {}:")
     if aux_labels := y_variable_inst.x_labels:
         if len(aux_labels) == len(axes):
             for i, aux_label in enumerate(aux_labels):
-                region = f"Ancillary region {i + 1}:"
-                label = region + "\n " + aux_label
+                label = aux_label
+                if aux_label_prefix:
+                    label = aux_label_prefix.format(i + 1) + "\n " + aux_label
                 this_annotation = annotate_kwargs.copy()
                 this_annotation["text"] = label
                 this_annotation["xy"] = (
