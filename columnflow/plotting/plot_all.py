@@ -424,8 +424,8 @@ def draw_errorbars(
         yerr = calculate_stat_error(h, error_type, density=density)
         # normalize yerr to the histogram = error propagation on standard deviation
         yerr = abs(yerr / norm)
-        # filter values
-        yerr = yerr[:, filter_mask]
+        # filter values (change Ghent: "variance" gives symmetric errors of shape (bins,), poisson (2, bins))
+        yerr = yerr[..., filter_mask]
         # replace inf with nan for any bin where norm = 0 and calculate_stat_error returns a non zero value
         yerr[np.isnan(yerr)] = np.nan
 

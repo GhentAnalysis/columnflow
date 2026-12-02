@@ -583,6 +583,9 @@ def prepare_stack_plot_config(
     line_hists, line_colors, line_labels, line_hide_stat_errors = [], [], [], []
     data_hists, data_hide_stat_errors = [], []
     data_label = None
+    # change Ghent: error type of the data points from the first data process (aux "data_error_type"), e.g. "variance"
+    # for a weighted MC prediction drawn as data
+    data_error_type = None
 
     default_shift = shift_insts[0].name if len(shift_insts) == 1 else "nominal"
 
@@ -594,6 +597,8 @@ def prepare_stack_plot_config(
             data_hide_stat_errors.append(proc_hide_stat_errors)
             if data_label is None:
                 data_label = process_inst.label
+            if data_error_type is None:
+                data_error_type = get_attr_or_aux(process_inst, "data_error_type", "poisson_unweighted")
         elif get_attr_or_aux(process_inst, "unstack", False):
             line_hists.append(remove_residual_axis_single(h, "shift", select_value=default_shift))
             line_colors.append(process_inst.color1)
@@ -751,7 +756,7 @@ def prepare_stack_plot_config(
             "kwargs": {
                 "norm": data_norm,
                 "label": data_label or "Data",
-                "error_type": "poisson_unweighted",
+                "error_type": data_error_type,
                 "density": density,
             },
         }
@@ -759,7 +764,7 @@ def prepare_stack_plot_config(
         if h_mc is not None:
             plot_config["data"]["ratio_kwargs"] = {
                 "norm": h_mc.values() * data_norm / mc_norm,
-                "error_type": "poisson_unweighted",
+                "error_type": data_error_type,
                 "density": density,
                 "show_zero_bins": False,
                 "mark_out_of_range": ratio_mark_out_of_range,
