@@ -252,9 +252,24 @@ def clean_fill_data(data: dict[str, Any], variable_insts: list[od.Variable]) -> 
     return new_data
 
 
+def drop_categories(self: HistProducer, data: dict[str, Any]) -> dict[str, Any]:
+    """
+    Removes the leaf category ids in ``self.skip_category_ids`` from the (per event) category ids of *data*.
+    """
+    skip_ids = getattr(self, "skip_category_ids", None)
+    if not skip_ids or not len(data["category"]):
+        return data
+    category_ids = data["category"]
+    keep = ~np.isin(ak.to_numpy(ak.flatten(category_ids, axis=1)), list(skip_ids))
+    return {**data, "category": category_ids[ak.unflatten(keep, ak.num(category_ids, axis=1))]}
+
+
 @hist_producer(
     # MergeShiftedHistograms (shift_collections) may take subshift histograms from the collection histograms
     fills_shift_collections=True,
+    # names or patterns (law.util.multi_match) of leaf categories that are not filled (derived hist producers, to keep
+    # the many shift bins of a collection small); None fills all leaf categories
+    skip_categories=None,
 )
 def shifts_hist(self: HistProducer, events: ak.Array, **kwargs) -> ak.Array:
     """
@@ -296,6 +311,16 @@ def shifts_hist(self: HistProducer, events: ak.Array, **kwargs) -> ak.Array:
             modifier = np.ones_like(nominal_arr)
             nonzero = np.nonzero(nominal_arr)
             modifier[nonzero] = Route(variation).apply(events).to_numpy()[nonzero] / nominal_arr[nonzero]
+            # a non-finite variation (e.g. a nan normalization of the varied weight in the selection stats) would
+            # turn the whole histogram bin into nan; such events keep the nominal weight
+            if not np.all(finite := np.isfinite(modifier)):
+                logger.warning_once(
+                    f"shifts_hist_nonfinite_{self.dataset_inst.name}_{subshift_inst.name}_{variation}",
+                    f"shifts_hist: {np.sum(~finite)} of {len(modifier)} events in this chunk of dataset "
+                    f"{self.dataset_inst.name} have a non-finite '{variation}' / '{nominal}', they keep the nominal "
+                    f"weight in {subshift_inst.name} (warned once per job)",
+                )
+                modifier[~finite] = 1.0
             subshift_weight = subshift_weight * modifier
         all_weights.append(subshift_weight)
 
@@ -383,6 +408,13 @@ def shifts_hist_init(self: HistProducer) -> None:
 def shifts_hist_post_init(self: HistProducer, task: law.Task, **kwargs) -> None:
     set_subshift_insts(self, task)
 
+    # ids of the leaf categories that are not filled
+    self.skip_category_ids = {
+        category_inst.id
+        for category_inst in self.config_inst.get_leaf_categories()
+        if self.skip_categories and law.util.multi_match(category_inst.name, self.skip_categories)
+    }
+
     # weight variations and the alias targets of the selection-dependent subshifts (e.g. Jet.pt_jer_up)
     self.uses |= set(map(optional, {c for s in self.subshift_insts for c in s.x("column_aliases", {}).values()}))
     if self.sel_subshift_insts and is_collection_job(self, task):
@@ -423,13 +455,14 @@ def shifts_hist_fill_hist(
     Fill the histogram. On a shift collection, once per weight-only subshift from *data* (nominal arrays, one weight
     column per subshift) and once per selection-dependent subshift from its shifted events of this chunk (variable
     selections, categories, processes and values evaluated on the shifted events with CreateHistograms.get_fill_data).
+    The leaf categories of *skip_categories* are not filled.
     """
     variable_insts = [
         self.config_inst.get_variable(key)
         for key in data
         if key not in ("category", "process", "shift", "weight")
     ]
-    new_data = clean_fill_data(data, variable_insts)
+    new_data = clean_fill_data(drop_categories(self, data), variable_insts)
     _fill = lambda d: fill_hist(h, d, last_edge_inclusive=task.last_edge_inclusive)
 
     if not is_collection_job(self, task):
@@ -457,7 +490,7 @@ def shifts_hist_fill_hist(
             variable_insts=variables,
             shift_id=subshift_inst.id,
         )
-        _fill(clean_fill_data(fill_data, variables))
+        _fill(clean_fill_data(drop_categories(self, fill_data), variables))
 
 
 @shifts_hist.post_process_hist
