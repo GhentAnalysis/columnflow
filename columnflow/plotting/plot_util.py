@@ -317,6 +317,28 @@ def apply_variable_settings(
             else:
                 raise ValueError(f"unknown x transformation '{trafo}'")
 
+        # optional: the x_labels of the variable as tick labels, one per bin, at the drawn bin centers
+        # (skipped when a hist hook has reduced the variable's axis, e.g. the ABCD TF axis of a 2D variable)
+        if (
+            get_attr_or_aux(var_inst, "x_tick_labels", False) and
+            var_inst.x_labels and
+            var_inst.name in list(hists.values())[0].axes.name
+        ):
+            from columnflow.plotting.plot_all import bin_centers
+
+            axis = list(hists.values())[0].axes[var_inst.name]
+            if len(var_inst.x_labels) != axis.size:
+                raise ValueError(
+                    f"variable '{var_inst.name}' has {len(var_inst.x_labels)} x_labels for {axis.size} bins",
+                )
+            ax_cfg = {
+                "xmajorticks": list(bin_centers(axis)),
+                "xmajorticklabels": var_inst.x_labels,
+                "xminorticks": [],
+            }
+            variable_style_config[var_inst].setdefault("ax_cfg", {}).update(ax_cfg)
+            variable_style_config[var_inst].setdefault("rax_cfg", {}).update(ax_cfg)
+
     return hists, variable_style_config
 
 

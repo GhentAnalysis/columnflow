@@ -27,6 +27,13 @@ Per default all processes are merged along the third axis, unless they are speci
 ```
 The labels of the split processes are updated based on the `x_labels` of the gen level observable.
 
+The nominal and shifted histograms of a 2d variable (sum of all processes, one panel per bin of the second variable) are
+drawn by `plot_shifted_variable_unrolled`, e.g. in a `cf.PlotShiftedVariablesPerShift1D` task with
+```
+--variables lepton_pt-lepton_flavour
+--plot-function columnflow.plotting.cmsGhent.unrolled.plot_shifted_variable_unrolled
+```
+
 """
 
 from __future__ import annotations
@@ -46,10 +53,14 @@ from columnflow.plotting.plot_util import (
     remove_residual_axis,
     apply_variable_settings,
     apply_process_settings,
+    apply_process_scaling,
+    apply_density,
+    remove_negative_contributions,
     apply_ax_kwargs,
     get_cms_label,
     get_position,
 )
+from columnflow.hist_util import add_missing_shifts, sum_hists
 from columnflow.types import TYPE_CHECKING
 
 np = maybe_import("numpy")
@@ -180,10 +191,6 @@ def plot_unrolled(
     variable_settings: dict | None = None,
     **kwargs,
 ) -> plt.Figure:
-    import mplhep
-    import matplotlib as mpl
-    import matplotlib.pyplot as plt
-
     # remove shift axis from histograms
     if len(shift_insts) == 1:
         # when there is exactly one shift bin, we can remove the shift axis
@@ -216,6 +223,40 @@ def plot_unrolled(
         yscale=yscale,
     )
     style_config = law.util.merge_dicts(default_style_config, style_config, deep=True)
+
+    if shape_norm:
+        style_config["ax_cfg"]["ylabel"] = r"$\Delta N/N$"
+
+    if density:
+        unit = x_variable_inst.unit
+        style_config["ax_cfg"]["ylabel"] = f"Entries / {unit}" if unit else "Entries / unit"
+
+    # one stack plot config per panel
+    plot_configs = [
+        prepare_stack_plot_config(hist, shift_insts=shift_insts, shape_norm=shape_norm, **kwargs)
+        for hist in hists
+    ]
+
+    return draw_unrolled(plot_configs, x_variable_inst, y_variable_inst, style_config, **kwargs)
+
+
+def draw_unrolled(
+    plot_configs: list[dict],
+    x_variable_inst: od.Variable,
+    y_variable_inst: od.Variable,
+    style_config: dict,
+    aux_labels: list[str] | None = None,
+    **kwargs,
+) -> tuple[plt.Figure, tuple]:
+    """
+    Draws one panel (and ratio panel) per bin of *y_variable_inst*, side by side, from the per-panel *plot_configs*
+    (entries as for :py:func:`columnflow.plotting.plot_all.plot_all`). *aux_labels* are the panel annotations (default:
+    the ``x_labels`` of *y_variable_inst*).
+    """
+    import mplhep
+    import matplotlib as mpl
+    import matplotlib.pyplot as plt
+
     skip_ratio = kwargs.get("skip_ratio", False)
 
     # invoke all plots methods
@@ -233,8 +274,6 @@ def plot_unrolled(
     # get some general settings from the reco variable
     discrete_x = x_variable_inst.discrete_x
     x_labels = x_variable_inst.x_labels
-    log_y = x_variable_inst.log_y
-    unit = x_variable_inst.unit
 
     # create (2, n_aux) canvas
     figsize = (16, 10)
@@ -250,21 +289,11 @@ def plot_unrolled(
         x = (axes, )
     if y_variable_inst.n_bins == 1:
         axes = [axes]
+        if not skip_ratio:
+            raxes = [raxes]
 
-    for i, hist in enumerate(hists):
+    for i, plot_config in enumerate(plot_configs):
         ax = axes[i]
-
-        plot_config = prepare_stack_plot_config(hist, shift_insts=shift_insts, shape_norm=shape_norm, **kwargs)
-
-        if shape_norm:
-            style_config["ax_cfg"]["ylabel"] = r"$\Delta N/N$"
-
-        if density:
-            if unit:
-                ylabel = f"Entries / {unit}"
-            else:
-                ylabel = "Entries / unit"
-            style_config["ax_cfg"]["ylabel"] = ylabel
 
         for key, cfg in plot_config.items():
             if "method" not in cfg:
@@ -376,8 +405,6 @@ def plot_unrolled(
             "alignment": "left",
             "labelspacing": 0.2,
         }
-        if len(variable_insts) > 2:
-            legend_kwargs["labelspacing"] = 0.2
         legend_kwargs.update(style_config.get("legend_cfg", {}))
 
         # overwrite some forced options for this plotting style
@@ -457,7 +484,9 @@ def plot_unrolled(
 
     # add aux binning labels to the top right of each plot
     aux_label_prefix = style_config.get("aux_label_prefix", "Ancillary region {}:")
-    if aux_labels := y_variable_inst.x_labels:
+    if aux_labels is None:
+        aux_labels = y_variable_inst.x_labels
+    if aux_labels:
         if len(aux_labels) == len(axes):
             for i, aux_label in enumerate(aux_labels):
                 label = aux_label
@@ -488,3 +517,147 @@ def plot_unrolled(
     plt.tight_layout()
 
     return fig, x
+
+
+def plot_shifted_variable_unrolled(
+    hists: OrderedDict,
+    config_inst: od.Config,
+    category_inst: od.Category,
+    variable_insts: list[od.Variable],
+    shift_insts: list[od.Shift] | None,
+    style_config: dict | None = None,
+    density: bool | None = False,
+    shape_norm: bool = False,
+    yscale: str | None = None,
+    hide_stat_errors: bool | None = None,
+    legend_title: str | None = None,
+    process_settings: dict | None = None,
+    variable_settings: dict | None = None,
+    **kwargs,
+) -> tuple[plt.Figure, tuple]:
+    """
+    Unrolled version of :py:func:`columnflow.plotting.plot_functions_1d.plot_shifted_variable` for a 2d variable
+    (e.g. ``--variables lepton_pt-lepton_flavour``, task ``cf.PlotShiftedVariablesPerShift1D``): the sum of all
+    processes for the nominal and the shifted histograms, one panel per bin of the second variable, with the ratio to
+    nominal below. The legend gives the integrated rate change of each shift, the panel annotations the one per panel.
+    """
+    import hist
+
+    if len(variable_insts) != 2:
+        raise AssertionError(
+            "columnflow.plotting.cmsGhent.unrolled.plot_shifted_variable_unrolled needs a 2d variable, "
+            f"but a {len(variable_insts)}d variable has been provided",
+        )
+    x_variable_inst, y_variable_inst = variable_insts
+
+    hists, process_style_config = apply_process_settings(hists, process_settings)
+    hists, variable_style_config = apply_variable_settings(hists, variable_insts, variable_settings)
+    if kwargs.get("remove_negative", None):
+        hists = remove_negative_contributions(hists)
+    hists = apply_process_scaling(hists)
+    if density:
+        hists = apply_density(hists, density)
+
+    # add missing shifts to all histograms and sum over processes
+    all_shifts = set.union(*[set(h.axes["shift"]) for h in hists.values()])
+    for h in hists.values():
+        add_missing_shifts(h, all_shifts, str_axis="shift", nominal_bin="nominal")
+    h_sum = sum_hists(hists.values())
+
+    colors = {
+        "nominal": "black",
+        "up": "red",
+        "down": "blue",
+    }
+    shift_insts_sum = [config_inst.get_shift(shift_name) for shift_name in h_sum.axes["shift"]]
+
+    # integrated rate change per shift for the legend
+    def rate_change(h_shift, h_nominal) -> float:
+        return h_shift.values().sum() / h_nominal.values().sum() - 1
+
+    h_nominal_all = h_sum[{"shift": hist.loc("nominal")}]
+    labels = {}
+    for shift_inst in shift_insts_sum:
+        label = shift_inst.label
+        if not shift_inst.is_nominal:
+            diff = rate_change(h_sum[{"shift": hist.loc(shift_inst.name)}], h_nominal_all)
+            label += " ({0:+.2f}%)".format(diff * 100)
+        labels[shift_inst.name] = label
+
+    # one plot config per bin of the second variable
+    y_name = y_variable_inst.name
+    n_panels = h_sum.axes[y_name].size
+    plot_configs = []
+    panel_changes = []
+    for i in range(n_panels):
+        h_panel = h_sum[{y_name: i}]
+        h_panel_nominal = h_panel[{"shift": hist.loc("nominal")}]
+        ratio_norm = h_panel_nominal.values()
+
+        plot_config = OrderedDict()
+        changes = []
+        for shift_inst in shift_insts_sum:
+            h = h_panel[{"shift": hist.loc(shift_inst.name)}]
+            if not shift_inst.is_nominal:
+                changes.append("{0}: {1:+.2f}%".format(
+                    shift_inst.direction,
+                    rate_change(h, h_panel_nominal) * 100,
+                ))
+            plot_config[shift_inst.name] = plot_cfg = {
+                "method": "draw_hist",
+                "hist": h,
+                "kwargs": {
+                    "norm": h.values().sum() if shape_norm else 1,
+                    "label": labels[shift_inst.name],
+                    "color": colors[shift_inst.direction],
+                },
+                "ratio_kwargs": {
+                    "norm": ratio_norm,
+                    "color": colors[shift_inst.direction],
+                },
+            }
+            if hide_stat_errors:
+                for key in ("kwargs", "ratio_kwargs"):
+                    plot_cfg[key]["yerr"] = None
+        plot_configs.append(plot_config)
+        panel_changes.append(", ".join(changes))
+
+    # panel annotations: bin label of the second variable and the rate change in that panel
+    y_labels = y_variable_inst.x_labels
+    if not y_labels or len(y_labels) != n_panels:
+        y_labels = [f"{y_variable_inst.x_title} bin {i}" for i in range(n_panels)]
+    aux_labels = [f"{y_label}\n{change}" for y_label, change in zip(y_labels, panel_changes)]
+
+    # legend title: process label if only one process, then the category label
+    if not legend_title and len(hists) == 1:
+        legend_title = list(hists.keys())[0].label
+
+    if not yscale:
+        yscale = "log" if x_variable_inst.log_y else "linear"
+
+    default_style_config = prepare_style_config(
+        config_inst=config_inst,
+        variable_inst=x_variable_inst,
+        category_inst=category_inst,
+        density=density,
+        shape_norm=shape_norm,
+        yscale=yscale,
+    )
+    default_style_config["rax_cfg"]["ylim"] = (0.25, 1.75)
+    default_style_config["rax_cfg"]["ylabel"] = "Ratio"
+    if shape_norm:
+        default_style_config["ax_cfg"]["ylabel"] = "Normalized entries"
+    style_config = law.util.merge_dicts(
+        default_style_config,
+        process_style_config,
+        variable_style_config[x_variable_inst],
+        style_config,
+        deep=True,
+    )
+    if legend_title:
+        category_text = style_config.get("annotate_cfg", {}).get("text")
+        style_config.setdefault("annotate_cfg", {})["text"] = (
+            f"{legend_title}\n{category_text}" if category_text else legend_title
+        )
+
+    return draw_unrolled(plot_configs, x_variable_inst, y_variable_inst, style_config, aux_labels=aux_labels, **kwargs)
