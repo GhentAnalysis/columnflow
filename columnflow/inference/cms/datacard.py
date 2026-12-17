@@ -718,8 +718,12 @@ class DatacardWriter(object):
                 # fake data from processes
                 h_data = []
                 for proc_name in cat_obj.data_from_processes:
+                    # change Ghent: a leading "-" subtracts the process (e.g. a template that enters the model with a
+                    # negative rateParam), so that the fake data equal the prefit model
+                    sign = -1 if proc_name.startswith("-") else 1
+                    proc_name = proc_name.removeprefix("-")
                     if proc_name in proc_hists:
-                        h_data.extend([hd[od.Shift.NOMINAL] for hd in proc_hists[proc_name].values()])
+                        h_data.extend([sign * hd[od.Shift.NOMINAL] for hd in proc_hists[proc_name].values()])
                     else:
                         logger.warning(f"process '{proc_name}' not found in histograms for creating fake data, skipping")
                 if not h_data:

@@ -255,7 +255,9 @@ class InferenceModel(Derivable, metaclass=InferenceModelMeta):
         :param config_data: Dictionary mapping names of :py:class:`order.Config` objects to dictionaries following the
             :py:meth:`category_config_spec` that wrap settings like category, variable and real datasets in that config.
         :param data_from_processes: Optional list of names of :py:meth:`process_spec` objects that, when
-            *config_data_datasets* is not defined, make up a fake data contribution.
+            *config_data_datasets* is not defined, make up a fake data contribution. (change Ghent) A name with a
+            leading ``-`` is subtracted (cms datacard writer), for processes that enter the model with a negative
+            rateParam.
         :param flow_strategy: A :py:class:`FlowStrategy` instance describing the strategy to handle over- and underflow
             bin contents.
         :param mc_stats: Either *None* to disable MC stat uncertainties, or an integer, a float or a tuple thereof to

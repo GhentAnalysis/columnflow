@@ -128,9 +128,6 @@ class CreateHistograms(_CreateHistograms):
             for ml_model_inst in self.ml_model_insts
         )))
 
-        # add hist producer dependent requirements
-        reqs["hist_producer"] = law.util.make_unique(law.util.flatten(self.hist_producer_inst.run_requires(task=self)))
-
         # require the full merge forest
         reqs["events"] = self.reqs.ProvideReducedEvents.req(self)
 
@@ -156,7 +153,13 @@ class CreateHistograms(_CreateHistograms):
             law.util.merge_dicts(reqs, t.workflow_requires(), inplace=True)
 
         # add hist producer dependent requirements
-        reqs["hist_producer"] = law.util.make_unique(law.util.flatten(self.hist_producer_inst.run_requires(task=self)))
+        # change Ghent: with --pilot, pass upstream workflows (e.g. the ProduceColumns of the selection-dependent
+        # subshifts of a shift collection, cmsGhent/shifts.py::shifts_hist_requires) through as their own workflow
+        # requirements, so that the branch jobs produce them instead of separate upstream workflows
+        reqs["hist_producer"] = list(map(
+            self.pilot_workflow_requires,
+            law.util.make_unique(law.util.flatten(self.hist_producer_inst.run_requires(task=self))),
+        ))
 
         return reqs
 

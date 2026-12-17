@@ -18,10 +18,14 @@ What is run is defined by a *combine config*, a plain dictionary stored in the a
   measured),
 - ``ranges`` (dict, optional): parameter -> ``(min, max)``, e.g. for rateParams written without a range (unbounded in
   combine: no robust-fit crossings, ``plotImpacts.py`` fails on infinite errors),
-- ``steps`` (list of ``(name, command)``): commands run in order after the fixed steps ``combine_cards`` and
-  ``text2workspace``. A command is a string with ``str.format`` placeholders, or a callable ``(task, ctx) -> str |
-  list[str]`` (e.g. for one command per POI); the strings a callable returns are formatted with ``ctx`` as well, so
-  literal braces must be doubled. Placeholders (keys of ``ctx``):
+- ``steps`` (list of ``(name, command)`` or ``(name, command, options)``): commands run in order after the fixed steps
+  ``combine_cards`` and ``text2workspace``. A command is a string with ``str.format`` placeholders, or a callable
+  ``(task, ctx) -> str | list[str]`` (e.g. for one command per POI); the strings a callable returns are formatted with
+  ``ctx`` as well, so literal braces must be doubled. ``options`` (dict, optional) has the keys ``after``: the steps
+  whose htcondor jobs must have finished before the step runs (``[]``: none, the step runs right away; without it, a
+  step waits for all submitted jobs), and ``htcondor`` (bool): with ``--combine-jobs htcondor``, each command of the
+  step runs as one job of one htcondor cluster (e.g. a script split into parts), locally they run one after another.
+  Placeholders (keys of ``ctx``):
 
   - ``{workspace}``: ``workspace.root``, ``{card}``: ``datacard.txt`` (the combined card),
   - ``{pois}``: comma-separated POIs, ``{pois_space}``: space-separated POIs (``ctx["pois_list"]``: the list, for
@@ -31,22 +35,47 @@ What is run is defined by a *combine config*, a plain dictionary stored in the a
     ``{ranges}``: ``--setParameterRanges <p>=<min>,<max>:...`` (empty without ``ranges``),
   - ``{asimov}``: ``-t -1`` (empty with ``--unblind``),
   - ``{parallel}``: the ``--n-parallel`` value,
+  - ``{jobs}``: how a ``combineTool.py`` command runs its combine fits: ``--parallel <n-parallel>`` with
+    ``--combine-jobs local``, ``--job-mode condor --task-name <step> --dry-run`` with ``--combine-jobs htcondor``
+    (see below),
   - ``{scripts}``: ``analysis_inst.x.combine_scripts_dir`` (env vars expanded), for analysis scripts,
   - ``{postfit_shapes}``: ``postfit_shapes.root``, the pre- and postfit shapes in the CombineHarvester layout that
-    :py:class:`PlotPostFit` reads (written by a step named ``postfit_shapes``).
+    :py:class:`PlotPostFit` reads (a config needs a step named ``postfit_shapes``; the file may be written by it or by
+    later steps, e.g. a merge of per-bin parts).
 
 All commands run in the output directory. Each step logs to ``logs/<step>.log``, all commands are written to
-``commands.sh`` (to reproduce the result by hand inside the sandbox), and ``done.json`` (steps, return codes,
-durations) is written last and marks the task as complete; a failed run keeps the directory for debugging.
+``commands.sh`` (to reproduce the result by hand inside the sandbox; with ``--combine-jobs htcondor`` its combineTool
+lines only write the condor files), and ``done.json`` (steps, return codes, durations) is written last and marks the
+task as complete; a failed run keeps the directory for debugging.
 
-The task runs locally only (local outputs, the CMSSW sandbox is not bundled for remote jobs). ``--unblind`` drops
-``-t -1`` and requires an inference model without blinded categories (``data_from_processes``).
+The task itself runs locally only (local outputs, the CMSSW sandbox is not bundled for remote jobs). ``--unblind``
+drops ``-t -1`` and requires an inference model without blinded categories (``data_from_processes``).
+
+With ``--combine-jobs htcondor`` (default: law.cfg ``[analysis] combine_jobs``, else ``local``), the fits of the
+``combineTool.py`` commands with ``{jobs}`` run as htcondor jobs, one job per combine command: combineTool writes
+``condor_<step>.{sh,sub}`` in the output directory (``--dry-run``), the task adapts the submit file (no htcondor file
+transfer, ``initialdir``, memory, ``batch_name``, law.cfg ``combine_htcondor_requirements``; failed jobs are held, not
+released), submits it and goes on with the next step. Steps wait for jobs as given by their ``after`` option, and the
+task waits for all jobs at the end; a failed or held job removes all jobs of the task and fails it, as does an
+interrupt or SIGTERM of the task; jobs left over from an earlier run in the same directory are removed at the start.
+The job outputs (``.out``, ``.err``) are appended to ``logs/<step>.log``, the htcondor files are moved to
+``logs/condor/<step>/``. The jobs run in place: the worker nodes must see the output directory and the CMSSW area of
+the combine sandbox under the same paths (shared file system). For steps with the option ``htcondor``, the task writes
+``condor_<step>.{sh,sub}`` itself, with the job setup of combineTool.
+
+``--rerun-steps a,b`` reruns only these steps in the output directory of an earlier run that failed (e.g. in its last
+step, after hours of fits): the directory and its outputs are kept, the other steps are not run and are marked as
+skipped in ``done.json``. The kept outputs must fit the current commands of the rerun steps.
 """
 
 from __future__ import annotations
 
+import glob
 import os
+import re
 import shlex
+import signal
+import subprocess
 import threading
 import time
 
@@ -80,6 +109,8 @@ default_combine_sandbox = law.config.get_expanded(
     "combine_sandbox",
     "bash::$CF_BASE/sandboxes/cmssw_combine.sh",
 )
+default_combine_jobs = law.config.get_expanded("analysis", "combine_jobs", "local")
+default_combine_htcondor_requirements = law.config.get_expanded("analysis", "combine_htcondor_requirements", "")
 
 
 class CombineFits(_SerializeInferenceModelBase):
@@ -101,7 +132,31 @@ class CombineFits(_SerializeInferenceModelBase):
     n_parallel = luigi.IntParameter(
         default=8,
         significant=False,
-        description="number of parallel fits for commands that support it ('{parallel}'); default: 8",
+        description="number of parallel fits for commands that support it ('{parallel}', '{jobs}' with "
+        "--combine-jobs local); default: 8",
+    )
+    combine_jobs = luigi.ChoiceParameter(
+        default=default_combine_jobs,
+        choices=("htcondor", "local"),
+        significant=False,
+        description="where the fits of the combineTool commands with '{jobs}' run: as htcondor jobs or locally with "
+        f"--n-parallel processes; default: law.cfg [analysis] combine_jobs or 'local' ('{default_combine_jobs}')",
+    )
+    htcondor_memory = luigi.IntParameter(
+        default=2000,
+        significant=False,
+        description="memory requested per htcondor job in MB; default: 2000",
+    )
+    poll_interval = luigi.FloatParameter(
+        default=60.0,
+        significant=False,
+        description="seconds between two status queries of the htcondor jobs; default: 60",
+    )
+    rerun_steps = law.CSVParameter(
+        default=(),
+        significant=False,
+        description="rerun only these steps in the existing output directory of an earlier, failed run (its outputs "
+        "are kept, the other steps are skipped); default: empty (fresh run of all steps)",
     )
     combine_sandbox = luigi.Parameter(
         default=default_combine_sandbox,
@@ -118,6 +173,13 @@ class CombineFits(_SerializeInferenceModelBase):
 
     # file of the pre- and postfit shapes ('{postfit_shapes}'), read by PlotPostFit
     postfit_shapes_file = "postfit_shapes.root"
+
+    # value of '{jobs}' with --combine-jobs htcondor, replaced per command (the task name is the step's log name)
+    jobs_token = "@CF_COMBINE_JOBS@"
+
+    # lines of combineTool's condor submit file dropped by the task: the release of held (failed) jobs, a held job fails
+    # the task
+    condor_drop_prefixes = ("periodic_release", "# Periodically")
 
     @classmethod
     def resolve_combine_config(cls, params: dict[str, Any]) -> dict[str, Any]:
@@ -199,6 +261,7 @@ class CombineFits(_SerializeInferenceModelBase):
             ),
             "asimov": "" if self.unblind else "-t -1",
             "parallel": self.n_parallel,
+            "jobs": self.jobs_token if self.combine_jobs == "htcondor" else f"--parallel {self.n_parallel}",
             "scripts": os.path.expandvars(os.path.expanduser(scripts)),
             "postfit_shapes": self.postfit_shapes_file,
         }
@@ -207,6 +270,216 @@ class CombineFits(_SerializeInferenceModelBase):
         cmds = step(self, ctx) if callable(step) else step
         cmds = [cmds] if isinstance(cmds, str) else list(cmds)
         return [cmd.format(**ctx).strip() for cmd in cmds]
+
+    def _write_condor(self, work_path: str, log_name: str, cmds: list[str], env: dict[str, str]) -> None:
+        """
+        Writes ``condor_<log_name>.{sh,sub}`` in *work_path* for the commands *cmds*, one job each, with the job setup
+        of combineTool's condor mode (the CMSSW environment of the combine sandbox).
+        """
+        lines = [
+            "#!/bin/sh",
+            "ulimit -s unlimited",
+            "set -e",
+            f"cd {shlex.quote(os.path.join(env['CMSSW_BASE'], 'src'))}",
+            f"export SCRAM_ARCH={env['SCRAM_ARCH']}",
+            "source /cvmfs/cms.cern.ch/cmsset_default.sh",
+            "eval `scramv1 runtime -sh`",
+            f"cd {shlex.quote(work_path)}",
+            "",
+        ]
+        for i, cmd in enumerate(cmds):
+            lines += [f"if [ $1 -eq {i} ]; then", f"  {cmd}", "fi"]
+        sh_path = os.path.join(work_path, f"condor_{log_name}.sh")
+        with open(sh_path, "w") as f:
+            f.write("\n".join(lines) + "\n")
+        os.chmod(sh_path, 0o755)
+
+        with open(os.path.join(work_path, f"condor_{log_name}.sub"), "w") as f:
+            f.write(
+                f"executable = condor_{log_name}.sh\n"
+                "arguments = $(ProcId)\n"
+                f"output = {log_name}.$(ClusterId).$(ProcId).out\n"
+                f"error = {log_name}.$(ClusterId).$(ProcId).err\n"
+                f"log = {log_name}.$(ClusterId).log\n"
+                "on_exit_hold = (ExitBySignal == True) || (ExitCode != 0)\n"
+                f"queue {len(cmds)}\n",
+            )
+
+    def _remove_condor_files(self, work_path: str, log_name: str) -> None:
+        """
+        Removes ``condor_<log_name>.{sh,sub}`` left in *work_path* by an earlier, failed run (--rerun-steps), so that
+        only files written by this run are submitted.
+        """
+        for ext in ("sh", "sub"):
+            path = os.path.join(work_path, f"condor_{log_name}.{ext}")
+            if os.path.exists(path):
+                os.remove(path)
+
+    def _submit_condor(self, work_path: str, step_name: str, log_name: str) -> dict[str, Any] | None:
+        """
+        Adapts and submits ``condor_<log_name>.sub`` written by combineTool in *work_path*, if it exists, and returns
+        the record of the submitted cluster.
+        """
+        sub_path = os.path.join(work_path, f"condor_{log_name}.sub")
+        if not os.path.exists(sub_path):
+            return None
+
+        # replace combineTool's hold-and-release of failed jobs (a failed job fails the task), and add the settings of
+        # jobs that run in place on the shared file system
+        with open(sub_path) as f:
+            lines = [line for line in f.read().splitlines() if not line.strip().startswith(self.condor_drop_prefixes)]
+        queue_idx = next(i for i, line in enumerate(lines) if line.strip().startswith("queue"))
+        n_jobs = int(lines[queue_idx].split()[1])
+        if n_jobs == 0:
+            logger.warning(f"combine step '{log_name}' has no fits, nothing submitted")
+            return None
+        extra = [
+            "should_transfer_files = NO",
+            f"initialdir = {work_path}",
+            f"request_memory = {self.htcondor_memory}",
+            f"batch_name = {self.task_family}_{self.combine_config}_{log_name}",
+        ]
+        if default_combine_htcondor_requirements:
+            extra.append(f"requirements = {default_combine_htcondor_requirements}")
+        lines[queue_idx:queue_idx] = extra
+        with open(sub_path, "w") as f:
+            f.write("\n".join(lines) + "\n")
+
+        code, out, err = law.util.interruptable_popen(
+            ["condor_submit", "-terse", os.path.basename(sub_path)],
+            cwd=work_path,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        # -terse prints "<cluster>.<first proc> - <cluster>.<last proc>"
+        m = re.search(r"(\d+)\.\d+\s*-\s*\d+\.\d+", out or "")
+        if code != 0 or not m:
+            raise Exception(f"submission of {sub_path} failed with exit code {code}:\n{out}\n{err}")
+        cluster = m.group(1)
+        self.publish_message(f"submitted {n_jobs} htcondor job(s) of step '{log_name}' (cluster {cluster})")
+
+        return {
+            "step": step_name,
+            "log_name": log_name,
+            "cluster": cluster,
+            "job_ids": [f"{cluster}.{i}" for i in range(n_jobs)],
+            "finished": set(),
+            "t0": time.perf_counter(),
+        }
+
+    def _condor_log_success(self, rec: dict[str, Any], job_id: str, work_path: str) -> bool:
+        """
+        Returns whether the htcondor user log of the cluster of *rec* in *work_path* reports a normal termination with
+        return value 0 of *job_id*.
+        """
+        cluster, proc = job_id.split(".")
+        event = f"005 ({int(cluster):03d}.{int(proc):03d}.000)"
+        # the user log of combineTool's and of our own submit files: <log_name>.<cluster>.log
+        path = os.path.join(work_path, f"{rec['log_name']}.{cluster}.log")
+        if not os.path.exists(path):
+            return False
+        with open(path) as f:
+            lines = f.read().splitlines()
+        return any(
+            line.startswith(event) and "Normal termination (return value 0)" in lines[i + 1]
+            for i, line in enumerate(lines[:-1])
+        )
+
+    def _wait_condor(self, records: list[dict[str, Any]], pending: list[dict[str, Any]], work_path: str) -> None:
+        """
+        Waits until the htcondor jobs of *records* have finished. All clusters in *pending* are queried, so that a
+        failed job of any of them raises an exception right away; finished clusters are removed from *pending*.
+        """
+        if not records:
+            return
+        law.contrib.load("htcondor")
+        manager = law.htcondor.HTCondorJobManager()
+        last_msg = None
+        while True:
+            # jobs seen finished are not queried again: the schedd history of this site loses finished jobs after a few
+            # hours (2026-12-04: a job finished 7 h earlier was "not found" and failed the task)
+            open_ids = [job_id for rec in pending for job_id in rec["job_ids"] if job_id not in rec["finished"]]
+            data = manager.query(open_ids, silent=True) if open_ids else {}
+            if data is None:
+                # the query itself failed, try again later
+                logger.warning("query of the htcondor jobs failed, retrying")
+                time.sleep(self.poll_interval)
+                continue
+
+            states = []
+            for rec in list(pending):
+                jobs = [data[job_id] for job_id in rec["job_ids"] if job_id not in rec["finished"]]
+                for job in jobs:
+                    if job["status"] == manager.FAILED and self._condor_log_success(rec, job["job_id"], work_path):
+                        # not found in the queue nor the history, but terminated normally according to the job log
+                        job["status"] = manager.FINISHED
+                    if job["status"] == manager.FINISHED:
+                        rec["finished"].add(job["job_id"])
+                failed = [job for job in jobs if job["status"] == manager.FAILED]
+                if failed:
+                    errs = "\n".join(
+                        f"  {job['job_id']} (code {job['code']}): {job['error']}, see {work_path}/"
+                        f"{rec['log_name']}.{job['job_id']}.err"
+                        for job in failed[:10]
+                    )
+                    raise Exception(
+                        f"{len(failed)} htcondor job(s) of combine step '{rec['log_name']}' failed:\n{errs}",
+                    )
+                n_done = len(rec["finished"])
+                if n_done == len(rec["job_ids"]):
+                    self._finish_condor(rec, work_path)
+                    pending.remove(rec)
+                    continue
+                n_run = sum(job["status"] == manager.RUNNING for job in jobs)
+                n_idle = len(rec["job_ids"]) - n_done - n_run
+                states.append(f"{rec['log_name']}: {n_done} done, {n_run} running, {n_idle} idle")
+
+            if not any(rec in pending for rec in records):
+                return
+            msg = "waiting for htcondor jobs; " + "; ".join(states)
+            if msg != last_msg:
+                self.publish_message(msg)
+                last_msg = msg
+            time.sleep(self.poll_interval)
+
+    def _finish_condor(self, rec: dict[str, Any], work_path: str) -> None:
+        """
+        Appends the job outputs of the finished cluster *rec* to ``logs/<log_name>.log`` and moves its htcondor files to
+        ``logs/condor/<log_name>/``.
+        """
+        log_name, cluster = rec["log_name"], rec["cluster"]
+        duration = round(time.perf_counter() - rec["t0"], 1)
+        rec["result"]["duration_jobs"] = duration
+        self.publish_message(f"htcondor jobs of step '{log_name}' (cluster {cluster}) finished after {duration} s")
+
+        with open(os.path.join(work_path, "logs", f"{log_name}.log"), "a") as log:
+            for job_id in rec["job_ids"]:
+                for ext in ("out", "err"):
+                    path = os.path.join(work_path, f"{log_name}.{job_id}.{ext}")
+                    if os.path.exists(path):
+                        with open(path) as f:
+                            log.write(f"\n===== htcondor job {job_id} (std{ext}) =====\n{f.read()}")
+
+        condor_dir = os.path.join(work_path, "logs", "condor", log_name)
+        os.makedirs(condor_dir, exist_ok=True)
+        files = glob.glob(os.path.join(work_path, f"{log_name}.{cluster}.*"))
+        files += [os.path.join(work_path, f"condor_{log_name}.{ext}") for ext in ("sh", "sub")]
+        for path in files:
+            if os.path.exists(path):
+                # replace the files of an earlier run of the step (--rerun-steps)
+                os.replace(path, os.path.join(condor_dir, os.path.basename(path)))
+
+    def _cancel_condor(self, pending: list[dict[str, Any]]) -> None:
+        """
+        Removes the htcondor clusters in *pending*.
+        """
+        for rec in pending:
+            logger.warning(f"removing htcondor cluster {rec['cluster']} of combine step '{rec['log_name']}'")
+            law.util.interruptable_popen(
+                ["condor_rm", rec["cluster"]],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
 
     # no safe_output: a failed run keeps its directory (logs) for debugging, done.json marks completeness
     @law.decorator.log
@@ -223,14 +496,27 @@ class CombineFits(_SerializeInferenceModelBase):
                 "data_obs from processes (blinded)",
             )
 
-        # fresh work dir (the output directory itself)
+        # fresh work dir (the output directory itself), or the one of an earlier run with --rerun-steps; htcondor jobs
+        # of an earlier run in it (e.g. a killed task) would still write there
         work_dir = outputs["dir"]
-        if work_dir.exists():
-            work_dir.remove()
-        work_dir.touch()
+        rerun = set(self.rerun_steps)
+        if rerun and not work_dir.exists():
+            raise Exception(
+                f"--rerun-steps needs the output directory of an earlier run, {work_dir.abspath} is missing",
+            )
+        if self.combine_jobs == "htcondor":
+            law.util.interruptable_popen(
+                ["condor_rm", "-constraint", f"Iwd == \"{work_dir.abspath}\""],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
         work_path = work_dir.abspath
-        os.makedirs(os.path.join(work_path, "cards"))
-        os.makedirs(os.path.join(work_path, "logs"))
+        if not rerun:
+            if work_dir.exists():
+                work_dir.remove()
+            work_dir.touch()
+            os.makedirs(os.path.join(work_path, "cards"))
+            os.makedirs(os.path.join(work_path, "logs"))
 
         # copy the cards and shapes of all categories
         def quote(args: list[str]) -> str:
@@ -239,8 +525,9 @@ class CombineFits(_SerializeInferenceModelBase):
 
         card_args = []
         for cat_name, targets in self.input().targets.items():
-            for key in ("card", "shapes"):
-                targets[key].copy_to_local(os.path.join(work_path, "cards", targets[key].basename))
+            if not rerun:
+                for key in ("card", "shapes"):
+                    targets[key].copy_to_local(os.path.join(work_path, "cards", targets[key].basename))
             card_args.append(f"{cat_name}=cards/{targets['card'].basename}")
 
         # all steps: fixed ones first, then the configured ones
@@ -251,45 +538,119 @@ class CombineFits(_SerializeInferenceModelBase):
             *cfg.get("steps", []),
         ]
 
-        # environment of the combine sandbox (created on first use, which installs it if needed)
+        # environment of the combine sandbox (created on first use, which installs it if needed); combineTool takes the
+        # directory of its condor jobs from PWD
         with self.publish_step(f"loading combine sandbox {self.combine_sandbox} ..."):
-            env = law.Sandbox.new(self.combine_sandbox).env
+            env = dict(law.Sandbox.new(self.combine_sandbox).env)
+        env["PWD"] = work_path
+
+        unknown = rerun - {step[0] for step in steps}
+        if unknown:
+            raise ValueError(f"--rerun-steps names no step of combine config '{self.combine_config}': {unknown}")
 
         # run them
         commands_file = os.path.join(work_path, "commands.sh")
         sandbox_script = law.Sandbox.new(self.combine_sandbox).script
-        with open(commands_file, "w") as f:
-            f.write(
-                "#!/usr/bin/env bash\n"
-                f"# combine config '{self.combine_config}' of {self.task_family}, inference model "
-                f"'{self.inference_model}'\n"
-                f"# run inside {work_path} in the combine sandbox, e.g. in a sourced shell:\n"
-                f"#   cf_sandbox {os.path.splitext(os.path.basename(sandbox_script))[0]} bash commands.sh\n"
-                "set -e\n",
-            )
-        os.chmod(commands_file, 0o755)
+        if rerun:
+            with open(commands_file, "a") as f:
+                f.write(f"\n# rerun of steps {', '.join(self.rerun_steps)} ({time.strftime('%Y-%m-%d %H:%M')})\n")
+        else:
+            with open(commands_file, "w") as f:
+                f.write(
+                    "#!/usr/bin/env bash\n"
+                    f"# combine config '{self.combine_config}' of {self.task_family}, inference model "
+                    f"'{self.inference_model}'\n"
+                    f"# run inside {work_path} in the combine sandbox, e.g. in a sourced shell:\n"
+                    f"#   cf_sandbox {os.path.splitext(os.path.basename(sandbox_script))[0]} bash commands.sh\n"
+                    "set -e\n",
+                )
+            os.chmod(commands_file, 0o755)
+        # a step waits for earlier steps only
+        seen = set()
+        for step_name, _, *step_opts in steps:
+            unknown = set((step_opts[0] if step_opts else {}).get("after") or []) - seen
+            if unknown:
+                raise ValueError(f"option 'after' of combine step '{step_name}' names no earlier step: {unknown}")
+            seen.add(step_name)
+
         results = []
-        for step_name, step in steps:
-            for i, cmd in enumerate(self._build_commands(step, ctx)):
-                log_name = step_name if i == 0 else f"{step_name}_{i}"
-                log_file = os.path.join("logs", f"{log_name}.log")
-                with open(commands_file, "a") as f:
-                    f.write(f"\n# {log_name}\n{cmd}\n")
-                self.publish_message(f"running step '{log_name}': {cmd}")
-                t0 = time.perf_counter()
-                code = law.util.interruptable_popen(
-                    f"set -o pipefail; ( {cmd} ) 2>&1 | tee {log_file}",
-                    shell=True,
-                    executable="/bin/bash",
-                    env=env,
-                    cwd=work_path,
-                )[0]
-                duration = round(time.perf_counter() - t0, 1)
-                results.append({"step": log_name, "command": cmd, "returncode": code, "duration": duration})
-                if code != 0:
-                    raise Exception(
-                        f"combine step '{log_name}' failed with exit code {code}, see {work_path}/{log_file}",
-                    )
+        # submitted htcondor clusters that have not finished yet
+        pending = []
+
+        # a SIGTERM (e.g. kill of a detached law run) raises, so that the jobs are removed below
+        def sigterm(signum, frame):
+            raise KeyboardInterrupt(f"{self.task_family} received SIGTERM")
+        try:
+            prev_sigterm = signal.signal(signal.SIGTERM, sigterm)
+        except ValueError:
+            # not the main thread
+            prev_sigterm = None
+
+        try:
+            for step_name, step, *step_opts in steps:
+                if rerun and step_name not in rerun:
+                    results.append({"step": step_name, "skipped": "rerun_steps"})
+                    continue
+                opts = step_opts[0] if step_opts else {}
+                # wait for the jobs of the steps this one needs (all without the option "after")
+                after = opts.get("after")
+                self._wait_condor(
+                    [rec for rec in pending if after is None or rec["step"] in after],
+                    pending,
+                    work_path,
+                )
+                cmds = self._build_commands(step, ctx)
+                # a step whose commands are htcondor jobs
+                if opts.get("htcondor") and self.combine_jobs == "htcondor" and cmds:
+                    with open(commands_file, "a") as f:
+                        f.write(f"\n# {step_name} (htcondor jobs)\n" + "\n".join(cmds) + "\n")
+                    open(os.path.join(work_path, "logs", f"{step_name}.log"), "w").close()
+                    self._remove_condor_files(work_path, step_name)
+                    self._write_condor(work_path, step_name, cmds, env)
+                    result = {"step": step_name, "command": cmds, "returncode": 0, "duration": 0.0}
+                    results.append(result)
+                    rec = self._submit_condor(work_path, step_name, step_name)
+                    rec["result"] = result
+                    result.update(cluster=rec["cluster"], n_jobs=len(rec["job_ids"]))
+                    pending.append(rec)
+                    continue
+                for i, cmd in enumerate(cmds):
+                    log_name = step_name if i == 0 else f"{step_name}_{i}"
+                    log_file = os.path.join("logs", f"{log_name}.log")
+                    self._remove_condor_files(work_path, log_name)
+                    # only combineTool commands with '{jobs}' in condor mode write condor files
+                    condor_cmd = self.jobs_token in cmd
+                    cmd = cmd.replace(self.jobs_token, f"--job-mode condor --task-name {log_name} --dry-run")
+                    with open(commands_file, "a") as f:
+                        f.write(f"\n# {log_name}\n{cmd}\n")
+                    self.publish_message(f"running step '{log_name}': {cmd}")
+                    t0 = time.perf_counter()
+                    code = law.util.interruptable_popen(
+                        f"set -o pipefail; ( {cmd} ) 2>&1 | tee {log_file}",
+                        shell=True,
+                        executable="/bin/bash",
+                        env=env,
+                        cwd=work_path,
+                    )[0]
+                    duration = round(time.perf_counter() - t0, 1)
+                    result = {"step": log_name, "command": cmd, "returncode": code, "duration": duration}
+                    results.append(result)
+                    if code != 0:
+                        raise Exception(
+                            f"combine step '{log_name}' failed with exit code {code}, see {work_path}/{log_file}",
+                        )
+                    # a combineTool command in condor mode wrote a submit file instead of running the fits
+                    if condor_cmd and (rec := self._submit_condor(work_path, step_name, log_name)):
+                        rec["result"] = result
+                        result.update(cluster=rec["cluster"], n_jobs=len(rec["job_ids"]))
+                        pending.append(rec)
+            self._wait_condor(list(pending), pending, work_path)
+        except BaseException:
+            self._cancel_condor(pending)
+            raise
+        finally:
+            if prev_sigterm is not None:
+                signal.signal(signal.SIGTERM, prev_sigterm)
 
         outputs["done"].dump(
             {"combine_config": self.combine_config, "unblind": self.unblind, "steps": results},
@@ -334,6 +695,9 @@ class PlotPostFit(
     combine_config = CombineFits.combine_config
     unblind = CombineFits.unblind
     n_parallel = CombineFits.n_parallel
+    combine_jobs = CombineFits.combine_jobs
+    htcondor_memory = CombineFits.htcondor_memory
+    poll_interval = CombineFits.poll_interval
     combine_sandbox = CombineFits.combine_sandbox
 
     processes = law.CSVParameter(
@@ -372,7 +736,7 @@ class PlotPostFit(
         params = CombineFits.resolve_combine_config(params)
         if (analysis_inst := params.get("analysis_inst")) and params.get("combine_config") not in (None, law.NO_STR):
             steps = analysis_inst.x.combine_configs[params["combine_config"]].get("steps", [])
-            if "postfit_shapes" not in [name for name, _ in steps]:
+            if "postfit_shapes" not in [step[0] for step in steps]:
                 raise ValueError(
                     f"combine config '{params['combine_config']}' has no step 'postfit_shapes' that writes "
                     f"{CombineFits.postfit_shapes_file}",
@@ -564,7 +928,26 @@ class PlotPostFit(
 
         # shapes as hists of the variable with a nominal shift bin (as in PlotPostfitFromModel1D)
         def to_hist(h: hist.Hist, name: str) -> hist.Hist:
-            if h.axes[0].size != variable_inst.n_bins or not np.allclose(h.axes[0].edges, variable_inst.bin_edges):
+            edges = h.axes[0].edges
+            # change Ghent: a category rebinned by a hist hook (e.g. ttz's rebin_edges) has a subset of the variable's
+            # edges, plot it with these edges (variable_inst is a shallow copy)
+            if (
+                (h.axes[0].size != variable_inst.n_bins or not np.allclose(edges, variable_inst.bin_edges)) and
+                all(np.isclose(variable_inst.bin_edges, edge).any() for edge in edges)
+            ):
+                variable_inst.binning = [float(edge) for edge in edges]
+                # change Ghent: the x_labels of the fine bins do not fit any more, take those of the variable aux
+                # x_labels_by_edges (edges -> labels) for these edges, else none
+                if variable_inst.x_labels:
+                    variable_inst.x_labels = next(
+                        (
+                            list(labels)
+                            for aux_edges, labels in variable_inst.x("x_labels_by_edges", {}).items()
+                            if len(aux_edges) == len(edges) and np.allclose(aux_edges, edges)
+                        ),
+                        None,
+                    )
+            if h.axes[0].size != variable_inst.n_bins or not np.allclose(edges, variable_inst.bin_edges):
                 raise ValueError(
                     f"edges of the {stage} shape '{name}' of category '{cat_obj.name}' do not match the binning of "
                     f"variable '{variable_inst.name}'\nshape   : {h.axes[0].edges}\n"
@@ -575,6 +958,15 @@ class PlotPostFit(
                 categorical_axes=[("shift", "strcat", ["nominal"])],
                 weight=True,
             )
+            # change Ghent: a discrete_x variable gets an integer axis from its first to its last edge
+            # (hist_util.add_hist_axis), which undoes the merged bins of a rebinned category; use a variable axis with
+            # the edges of the shape then
+            if h2.axes[variable_inst.name].size != h.axes[0].size:
+                h2 = hist.Hist(
+                    h2.axes["shift"],
+                    hist.axis.Variable(edges, name=variable_inst.name, label=h2.axes[variable_inst.name].label),
+                    storage=hist.storage.Weight(),
+                )
             # values only: the variances of the shapes are fit uncertainties, which would be drawn as stat. errors
             h2.view(flow=True).value[...] = h.view(flow=True).value
             return h2
